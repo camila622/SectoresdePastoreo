@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>AgroControl Pro v23.0 - Gestión Ganadera</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css"/>
+    <style>
+        :root { --bg: #0f172a; --card: #1e293b; --verde: #10b981; --naranja: #f59e0b; --azul: #3b82f6; --text: #f1f5f9; }
+        body { margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; }
+        #sidebar { width: 400px; background: var(--card); padding: 20px; border-right: 1px solid #334155; overflow-y: auto; display: flex; flex-direction: column; }
+        #main { flex-grow: 1; display: flex; flex-direction: column; }
+        #map { flex: 2; min-height: 400px; }
+        .card { background: #0f172a; border-radius: 12px; padding: 15px; border-left: 5px solid var(--azul); margin-bottom: 15px; }
+        .sector-stat { background: #334155; padding: 10px; border-radius: 8px; margin-top: 10px; border: 1px solid var(--azul); }
+        .btn { width: 100%; padding: 12px; border: none; border-radius: 8px; font-weight: bold; cursor: pointer; text-transform: uppercase; margin-top: 10px; transition: 0.3s; }
+        .btn-save { background: var(--verde); color: white; }
+        .btn-excel { background: #166534; color: white; margin-bottom: 15px; }
+        label { font-size: 11px; color: #94a3b8; text-transform: uppercase; display: block; margin-top: 10px; font-weight: bold; }
+        input, select, textarea { width: 100%; padding: 10px; margin: 5px 0; border-radius: 6px; background: #1e293b; color: white; border: 1px solid #475569; box-sizing: border-box; }
+        #history { flex: 1; background: #020617; padding: 15px; overflow-y: auto; border-top: 2px solid #334155; font-size: 11px; }
+        table { width: 100%; border-collapse: collapse; }
+        th { background: #1e293b; color: var(--azul); padding: 8px; text-align: left; position: sticky; top: 0; }
+        td { padding: 8px; border-bottom: 1px solid #1e293b; }
+        .label-map { font-weight: bold; text-align: center; color: white; text-shadow: 1px 1px 2px black; padding: 4px; border-radius: 4px; pointer-events: none !important; }
+    </style>
+</head>
+<body>
+
+    <aside id="sidebar">
+        <h2 style="color: var(--azul); margin: 0 0 5px 0;">🚜 AgroControl Pro</h2>
+        
+        <button class="btn btn-excel" onclick="exportarExcel()">📥 Descargar Excel de Registros</button>
+
+        <div id="sector-summary">
+            <small style="color: #94a3b8;">CAPACIDAD DE CARGA POR SECTOR</small>
+            <div id="sector-list"></div>
+        </div>
+
+        <div id="editor" style="display:none; margin-top: 20px;">
+            <div class="card">
+                <h3 id="edit-title" style="margin:0; color: var(--verde);">Gestión de Lote</h3>
+                <label>Nombre del Lote:</label>
+                <input type="text" id="in-nombre">
+                <label>Sector / Campo:</label>
+                <input type="text" id="in-sector">
+                <label>Hectáreas:</label>
+                <input type="number" id="in-ha" step="0.01">
+                <label>Estado del Ciclo:</label>
+                <select id="in-estado">
+                    <option value="PASTOREO">PASTOREO (Verde)</option>
+                    <option value="RECUPERACION">RECUPERACIÓN (Naranja)</option>
+                    <option value="DESCANSO">DESCANSO (Azul)</option>
+                </select>
+                <div style="background: #1e293b; padding: 10px; border-radius: 8px; margin: 10px 0; border: 1px solid #475569;">
+                    <label>Días transcurridos al día de HOY:</label>
+                    <input type="number" id="in-dias-ya" value="0">
+                    <div style="text-align: center; margin-top:5px;">
+                        <small>Restan para los 180 d: </small><b id="display-rest">--</b>
+                    </div>
+                </div>
+                <button class="btn btn-save" onclick="guardarLote()">Guardar Cambios</button>
+                <button class="btn" style="background: #ef4444; font-size: 10px;" onclick="borrarLote()">Eliminar Lote</button>
+            </div>
+        </div>
+    </aside>
+
+    <div id="main">
+        <div id="map"></div>
+        <div id="history">
+            <h3 style="margin:0 0 10px 0; color: var(--azul); font-size: 14px;">📋 Historial de Movimientos</h3>
+            <table id="log-table">
+                <thead><tr><th>Fecha Registro</th><th>Lote</th><th>Sector</th><th>Estado</th><th>Ha</th></tr></thead>
+                <tbody id="log-body"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+    <script>
+        const map = L.map('map').setView([-34.6037, -58.3816], 13);
+        L.tileLayer('https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', { maxZoom: 20, subdomains:['mt0','mt1','mt2','mt3'] }).addTo(map);
+
+        const drawnItems = new L.FeatureGroup();
+        map.addLayer(drawnItems);
+        let selected = null;
+
+        const drawControl = new L.Control.Draw({
+            draw: { polygon: true, rectangle: true, circle: false, marker: false, polyline: false }
+        });
+        map.addControl(drawControl);
+
+        // PERSISTENCIA: CARGAR DATOS AL INICIAR
+        window.onload = () => {
+            const savedData = localStorage.getItem('agro_lotes_geo_v23');
+            if (savedData) {
+                const json = JSON.parse(savedData);
+                L.geoJSON(json, {
+                    onEachFeature: (feature, layer) => {
+                        layer.options.data = feature.properties;
+                        drawnItems.addLayer(layer);
+                    }
+                });
+            }
+            actualizarTodo();
+            renderLog();
+        };
+
+        map.on(L.Draw.Event.CREATED, (e) => {
+            const layer = e.layer;
+            let ha = L.GeometryUtil.geodesicArea(layer.getLatLngs()[0]) / 10000;
+            layer.options.data = {
+                nombre: "Lote " + (drawnItems.getLayers().length + 1),
+                sector: "General",
+                ha: ha.toFixed(2),
+                estado: 'DESCANSO',
+                fechaInicio: new Date().toISOString()
+            };
+            drawnItems.addLayer(layer);
+            guardarEnMemoria();
+            abrirEditor(layer);
+        });
+
+        drawnItems.on('click', (e) => abrirEditor(e.layer));
+
+        function abrirEditor(layer) {
+            selected = layer;
+            const d = layer.options.data;
+            document.getElementById('editor').style.display = 'block';
+            document.getElementById('in-nombre').value = d.nombre;
+            document.getElementById('in-sector').value = d.sector;
+            document.getElementById('in-ha').value = d.ha;
+            document.getElementById('in-estado').value = d.estado;
+            
+            const diasHoy = calcularDiasTranscurridos(d.fechaInicio);
+            document.getElementById('in-dias-ya').value = diasHoy;
+            document.getElementById('display-rest').innerText = 180 - diasHoy;
+        }
+
+        function calcularDiasTranscurridos(fechaISO) {
+            const inicio = new Date(fechaISO);
+            const hoy = new Date();
+            const dif = hoy - inicio;
+            return Math.floor(dif / (1000 * 60 * 60 * 24));
+        }
+
+        function guardarLote() {
+            const d = selected.options.data;
+            const nuevoEstado = document.getElementById('in-estado').value;
+            const diasYa = parseInt(document.getElementById('in-dias-ya').value) || 0;
+
+            // Recalcular fecha de inicio según los días informados hoy
+            let fechaFicticia = new Date();
+            fechaFicticia.setDate(fechaFicticia.getDate() - diasYa);
+            
+            d.fechaInicio = fechaFicticia.toISOString();
+            d.estado = nuevoEstado;
+            d.nombre = document.getElementById('in-nombre').value;
+            d.sector = document.getElementById('in-sector').value;
+            d.ha = parseFloat(document.getElementById('in-ha').value);
+
+            registrarLog(d);
+            actualizarTodo();
+            guardarEnMemoria();
+            alert("Información guardada. El contador seguirá avanzando mañana.");
+        }
+
+        function actualizarTodo() {
+            const sectores = {};
+            drawnItems.eachLayer(layer => {
+                const d = layer.options.data;
+                const trans = calcularDiasTranscurridos(d.fechaInicio);
+
+                let col = d.estado === 'PASTOREO' ? '#10b981' : (d.estado === 'RECUPERACION' ? '#f59e0b' : '#3b82f6');
+                layer.setStyle({ color: col, fillColor: col, fillOpacity: 0.5 });
+                layer.unbindTooltip();
+                layer.bindTooltip(`<b>${d.nombre}</b><br>${d.estado}<br>${trans} días`, { 
+                    permanent: true, direction: 'center', className: 'label-map' 
+                }).openTooltip();
+
+                if (!sectores[d.sector]) sectores[d.sector] = 0;
+                sectores[d.sector] += parseFloat(d.ha);
+            });
+
+            const list = document.getElementById('sector-list');
+            list.innerHTML = "";
+            for (let s in sectores) {
+                let haSector = sectores[s];
+                let capacidad = (haSector * 150) / 3500;
+                list.innerHTML += `<div class="sector-stat"><b>${s}</b><br><small>Ha: ${haSector.toFixed(2)}</small><br><b>Carga: ${capacidad.toFixed(1)} vacas</b></div>`;
+            }
+        }
+
+        function guardarEnMemoria() {
+            const data = drawnItems.toGeoJSON();
+            data.features.forEach((f, i) => {
+                f.properties = drawnItems.getLayers()[i].options.data;
+            });
+            localStorage.setItem('agro_lotes_geo_v23', JSON.stringify(data));
+        }
+
+        function registrarLog(d) {
+            let log = JSON.parse(localStorage.getItem('agro_sector_log_v23')) || [];
+            log.push({
+                fecha_registro: new Date().toLocaleString(),
+                lote: d.nombre,
+                sector: d.sector,
+                estado: d.estado,
+                ha: d.ha,
+                dias_al_momento: calcularDiasTranscurridos(d.fechaInicio)
+            });
+            localStorage.setItem('agro_sector_log_v23', JSON.stringify(log));
+            renderLog();
+        }
+
+        function renderLog() {
+            const log = JSON.parse(localStorage.getItem('agro_sector_log_v23')) || [];
+            const body = document.getElementById('log-body');
+            body.innerHTML = "";
+            [...log].reverse().slice(0, 30).forEach(i => {
+                body.innerHTML += `<tr><td>${i.fecha_registro}</td><td>${i.lote}</td><td>${i.sector}</td><td>${i.estado}</td><td>${i.ha}</td></tr>`;
+            });
+        }
+
+        function exportarExcel() {
+            const log = JSON.parse(localStorage.getItem('agro_sector_log_v23')) || [];
+            if(log.length === 0) return alert("No hay registros para exportar");
+            const ws = XLSX.utils.json_to_sheet(log);
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, ws, "Historial_Movimientos");
+            XLSX.writeFile(wb, "Historial_AgroControl.xlsx");
+        }
+
+        function borrarLote() {
+            if(confirm("¿Eliminar lote definitivamente?")) {
+                drawnItems.removeLayer(selected);
+                document.getElementById('editor').style.display = 'none';
+                actualizarTodo();
+                guardarEnMemoria();
+            }
+        }
+    </script>
+</body>
+</html>
